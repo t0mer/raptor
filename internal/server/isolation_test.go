@@ -210,3 +210,163 @@ func TestPerUserURLIsolation(t *testing.T) {
 		t.Errorf("admin sees %d tokens, want 2", len(apage.Data))
 	}
 }
+
+func createSchedule(t *testing.T, c *http.Client, base, body string) string {
+	t.Helper()
+	res := postJSON(t, c, base+"/api/v1/schedules", body)
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule status = %d", res.StatusCode)
+	}
+	var sc struct {
+		UUID string `json:"uuid"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&sc); err != nil {
+		t.Fatalf("decode schedule: %v", err)
+	}
+	return sc.UUID
+}
+
+func TestPerUserScheduleIsolation(t *testing.T) {
+	ts, _ := newAuthServer(t)
+	base := ts.URL
+
+	// Local dummy webhook target so POST /schedules/{id}/run completes fast.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+
+	admin := newClient(t)
+	res := postJSON(t, admin, base+"/api/v1/auth/bootstrap", `{"email":"admin@x.com","password":"supersecret"}`)
+	res.Body.Close()
+	for _, email := range []string{"alice@x.com", "bob@x.com"} {
+		r := postJSON(t, admin, base+"/api/v1/users", `{"email":"`+email+`","password":"supersecret","role":"user"}`)
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s status = %d", email, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	login := func(c *http.Client, email string) {
+		r := postJSON(t, c, base+"/api/v1/auth/login", `{"email":"`+email+`","password":"supersecret"}`)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("login %s status = %d", email, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+
+	alice, bob := newClient(t), newClient(t)
+	login(alice, "alice@x.com")
+	login(bob, "bob@x.com")
+
+	tokA := createToken(t, alice, base)
+	tokB := createToken(t, bob, base)
+
+	// Alice creates a token-linked schedule; Bob creates a standalone schedule.
+	schedA := createSchedule(t, alice, base, `{"name":"alice-hook","cron":"*/5 * * * *","token_id":"`+tokA+`","target_url":"`+target.URL+`"}`)
+	schedB := createSchedule(t, bob, base, `{"name":"bob-monitor","cron":"*/5 * * * *","target_url":"`+target.URL+`"}`)
+
+	// Alice lists schedules -> only her own.
+	lr, _ := alice.Get(base + "/api/v1/schedules")
+	var page struct {
+		Data []struct {
+			UUID string `json:"uuid"`
+		} `json:"data"`
+	}
+	json.NewDecoder(lr.Body).Decode(&page)
+	lr.Body.Close()
+	if len(page.Data) != 1 || page.Data[0].UUID != schedA {
+		t.Fatalf("alice sees %d schedules, want only %s", len(page.Data), schedA)
+	}
+
+	// Cross-user GET, runs, PUT, run-now, and DELETE must return 404.
+	for _, path := range []string{
+		"/api/v1/schedules/" + schedB,
+		"/api/v1/schedules/" + schedB + "/runs",
+	} {
+		r, _ := alice.Get(base + path)
+		r.Body.Close()
+		if r.StatusCode != http.StatusNotFound {
+			t.Errorf("alice GET %s = %d, want 404", path, r.StatusCode)
+		}
+	}
+
+	putReq, _ := http.NewRequest(http.MethodPut, base+"/api/v1/schedules/"+schedB, strings.NewReader(`{"name":"tampered"}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	pr, _ := alice.Do(putReq)
+	pr.Body.Close()
+	if pr.StatusCode != http.StatusNotFound {
+		t.Errorf("alice PUT bob's schedule = %d, want 404", pr.StatusCode)
+	}
+
+	runRes := postJSON(t, alice, base+"/api/v1/schedules/"+schedB+"/run", `{}`)
+	runRes.Body.Close()
+	if runRes.StatusCode != http.StatusNotFound {
+		t.Errorf("alice POST run bob's schedule = %d, want 404", runRes.StatusCode)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, base+"/api/v1/schedules/"+schedB, nil)
+	dr, _ := alice.Do(delReq)
+	dr.Body.Close()
+	if dr.StatusCode != http.StatusNotFound {
+		t.Errorf("alice DELETE bob's schedule = %d, want 404", dr.StatusCode)
+	}
+
+	// Cross-user token_id binding on create or update must be rejected (404).
+	badCreate := postJSON(t, alice, base+"/api/v1/schedules", `{"name":"hijack","cron":"*/5 * * * *","token_id":"`+tokB+`","run_actions":true}`)
+	badCreate.Body.Close()
+	if badCreate.StatusCode != http.StatusNotFound {
+		t.Errorf("alice create schedule with bob's token_id = %d, want 404", badCreate.StatusCode)
+	}
+
+	badPutReq, _ := http.NewRequest(http.MethodPut, base+"/api/v1/schedules/"+schedA, strings.NewReader(`{"token_id":"`+tokB+`"}`))
+	badPutReq.Header.Set("Content-Type", "application/json")
+	badPutRes, _ := alice.Do(badPutReq)
+	badPutRes.Body.Close()
+	if badPutRes.StatusCode != http.StatusNotFound {
+		t.Errorf("alice update schedule with bob's token_id = %d, want 404", badPutRes.StatusCode)
+	}
+
+	// Owner can still read and trigger their own schedule.
+	ownRun := postJSON(t, alice, base+"/api/v1/schedules/"+schedA+"/run", `{}`)
+	ownRun.Body.Close()
+	if ownRun.StatusCode != http.StatusOK {
+		t.Errorf("alice POST run own schedule = %d, want 200", ownRun.StatusCode)
+	}
+
+	// Admin sees all schedules and can inspect/delete them.
+	ar, _ := admin.Get(base + "/api/v1/schedules")
+	var apage struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	json.NewDecoder(ar.Body).Decode(&apage)
+	ar.Body.Close()
+	if len(apage.Data) != 2 {
+		t.Errorf("admin sees %d schedules, want 2", len(apage.Data))
+	}
+
+	// Anonymous visitors are isolated from each other and keep their schedules
+	// after registering an account.
+	openTS := newTestServer(t)
+	openBase := openTS.URL
+	anon1, anon2 := newClient(t), newClient(t)
+	anonSched := createSchedule(t, anon1, openBase, `{"name":"anon-job","cron":"*/5 * * * *","target_url":"`+target.URL+`"}`)
+
+	r2, _ := anon2.Get(openBase + "/api/v1/schedules/" + anonSched)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusNotFound {
+		t.Errorf("anon2 GET anon1 schedule = %d, want 404", r2.StatusCode)
+	}
+
+	reg := postJSON(t, anon1, openBase+"/api/v1/auth/register", `{"email":"migrated@x.com","password":"supersecret"}`)
+	reg.Body.Close()
+	if reg.StatusCode != http.StatusCreated {
+		t.Fatalf("anon1 register status = %d", reg.StatusCode)
+	}
+	afterReg, _ := anon1.Get(openBase + "/api/v1/schedules/" + anonSched)
+	afterReg.Body.Close()
+	if afterReg.StatusCode != http.StatusOK {
+		t.Errorf("migrated user GET own schedule = %d, want 200", afterReg.StatusCode)
+	}
+}

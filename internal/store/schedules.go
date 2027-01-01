@@ -9,7 +9,7 @@ import (
 	"github.com/t0mer/raptor/internal/models"
 )
 
-const scheduleColumns = `uuid, token_id, name, cron, target_url, method, body, run_actions,
+const scheduleColumns = `uuid, user_id, token_id, name, cron, target_url, method, body, run_actions,
 	expect_status, keyword, check_ssl, ssl_days, notify_url, enabled,
 	last_run, next_run, last_status, last_message, created_at, updated_at`
 
@@ -25,8 +25,8 @@ func (s *Store) CreateSchedule(ctx context.Context, sc *models.Schedule) error {
 		return fmt.Errorf("encrypt notify url: %w", err)
 	}
 	_, err = s.exec(ctx, `INSERT INTO schedules (`+scheduleColumns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		sc.UUID, sc.TokenID, sc.Name, sc.Cron, sc.TargetURL, sc.Method, sc.Body, boolToInt(sc.RunActions),
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		sc.UUID, sc.UserID, sc.TokenID, sc.Name, sc.Cron, sc.TargetURL, sc.Method, sc.Body, boolToInt(sc.RunActions),
 		sc.ExpectStatus, sc.Keyword, boolToInt(sc.CheckSSL), sc.SSLDays, notify, boolToInt(sc.Enabled),
 		nullTime(sc.LastRun), nullTime(sc.NextRun), sc.LastStatus, sc.LastMessage,
 		nowRFC3339(sc.CreatedAt), nowRFC3339(sc.UpdatedAt),
@@ -46,6 +46,25 @@ func (s *Store) GetSchedule(ctx context.Context, uuid string) (*models.Schedule,
 // ListSchedules returns all schedules, newest first.
 func (s *Store) ListSchedules(ctx context.Context) ([]*models.Schedule, error) {
 	return s.querySchedules(ctx, `SELECT `+scheduleColumns+` FROM schedules ORDER BY created_at DESC`)
+}
+
+// ListSchedulesForUser returns only the schedules owned by the given user.
+func (s *Store) ListSchedulesForUser(ctx context.Context, userID string) ([]*models.Schedule, error) {
+	return s.querySchedules(ctx,
+		`SELECT `+scheduleColumns+` FROM schedules WHERE user_id = ? ORDER BY created_at DESC`, userID)
+}
+
+// ReassignSchedules transfers ownership of all schedules from one owner id to
+// another (used to migrate an anonymous visitor's schedules onto their account).
+func (s *Store) ReassignSchedules(ctx context.Context, fromOwner, toOwner string) (int64, error) {
+	if fromOwner == "" || fromOwner == toOwner {
+		return 0, nil
+	}
+	res, err := s.exec(ctx, `UPDATE schedules SET user_id = ? WHERE user_id = ?`, toOwner, fromOwner)
+	if err != nil {
+		return 0, fmt.Errorf("reassign schedules: %w", err)
+	}
+	return res.RowsAffected()
 }
 
 // ListEnabledSchedules returns enabled schedules (for the runner).
@@ -156,7 +175,7 @@ func (s *Store) scanSchedule(sc scanner) (*models.Schedule, error) {
 		created, updated              string
 	)
 	err := sc.Scan(
-		&m.UUID, &m.TokenID, &m.Name, &m.Cron, &m.TargetURL, &m.Method, &m.Body, &runActions,
+		&m.UUID, &m.UserID, &m.TokenID, &m.Name, &m.Cron, &m.TargetURL, &m.Method, &m.Body, &runActions,
 		&m.ExpectStatus, &m.Keyword, &checkSSL, &m.SSLDays, &notify, &enabled,
 		&lastRun, &nextRun, &m.LastStatus, &m.LastMessage, &created, &updated,
 	)

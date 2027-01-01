@@ -142,6 +142,10 @@ func (a *API) completeLogin(w http.ResponseWriter, r *http.Request, u *models.Us
 			writeError(w, http.StatusInternalServerError, "failed to migrate URLs")
 			return false
 		}
+		if _, err := a.store.ReassignSchedules(r.Context(), c.Value, u.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to migrate schedules")
+			return false
+		}
 		auth.ClearOwnerCookie(w, a.secureCookies)
 	}
 	sess, err := a.auth.StartSession(r.Context(), u.ID)
