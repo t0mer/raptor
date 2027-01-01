@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/t0mer/raptor/internal/auth"
 	"github.com/t0mer/raptor/internal/models"
 	"github.com/t0mer/raptor/internal/notify"
 	"github.com/t0mer/raptor/internal/store"
@@ -64,7 +65,15 @@ type scheduleRequest struct {
 }
 
 func (a *API) listSchedules(w http.ResponseWriter, r *http.Request) {
-	list, err := a.store.ListSchedules(r.Context())
+	var (
+		list []*models.Schedule
+		err  error
+	)
+	if isAdmin(r) {
+		list, err = a.store.ListSchedules(r.Context())
+	} else {
+		list, err = a.store.ListSchedulesForUser(r.Context(), auth.OwnerFromContext(r.Context()))
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list schedules")
 		return
@@ -90,7 +99,18 @@ func (a *API) createSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid notify URL")
 		return
 	}
-	sc := &models.Schedule{UUID: uuid.NewString(), Method: "GET", SSLDays: 14, Enabled: true}
+	if body.TokenID != nil && *body.TokenID != "" {
+		if !a.validateScheduleTokenAccess(w, r, *body.TokenID) {
+			return
+		}
+	}
+	sc := &models.Schedule{
+		UUID:    uuid.NewString(),
+		UserID:  auth.OwnerFromContext(r.Context()),
+		Method:  "GET",
+		SSLDays: 14,
+		Enabled: true,
+	}
 	applyScheduleRequest(sc, &body)
 	if err := a.store.CreateSchedule(r.Context(), sc); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create schedule")
@@ -121,6 +141,11 @@ func (a *API) updateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid notify URL")
 		return
 	}
+	if body.TokenID != nil && *body.TokenID != "" {
+		if !a.validateScheduleTokenAccess(w, r, *body.TokenID) {
+			return
+		}
+	}
 	applyScheduleRequest(sc, &body)
 	if err := a.store.UpdateSchedule(r.Context(), sc); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update schedule")
@@ -130,8 +155,11 @@ func (a *API) updateSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) deleteSchedule(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "scheduleID")
-	if err := a.store.DeleteSchedule(r.Context(), id); err != nil {
+	sc, ok := a.loadSchedule(w, r)
+	if !ok {
+		return
+	}
+	if err := a.store.DeleteSchedule(r.Context(), sc.UUID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "schedule not found")
 			return
@@ -178,7 +206,41 @@ func (a *API) loadSchedule(w http.ResponseWriter, r *http.Request) (*models.Sche
 		writeError(w, http.StatusInternalServerError, "failed to load schedule")
 		return nil, false
 	}
+	if !a.canAccessSchedule(r, sc) {
+		writeError(w, http.StatusNotFound, "schedule not found")
+		return nil, false
+	}
 	return sc, true
+}
+
+// canAccessSchedule reports whether the request's owner may manage a schedule.
+// Admins access everything; otherwise the schedule must belong to the request's
+// owner (registered user id or anonymous owner id).
+func (a *API) canAccessSchedule(r *http.Request, sc *models.Schedule) bool {
+	if isAdmin(r) {
+		return true
+	}
+	owner := auth.OwnerFromContext(r.Context())
+	return owner != "" && sc.UserID == owner
+}
+
+// validateScheduleTokenAccess ensures a non-empty token_id refers to a token
+// the caller is allowed to access.
+func (a *API) validateScheduleTokenAccess(w http.ResponseWriter, r *http.Request, tokenID string) bool {
+	tok, err := a.store.GetToken(r.Context(), tokenID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "token not found")
+		return false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load token")
+		return false
+	}
+	if !a.canAccessToken(r, tok) {
+		writeError(w, http.StatusNotFound, "token not found")
+		return false
+	}
+	return true
 }
 
 func applyScheduleRequest(sc *models.Schedule, body *scheduleRequest) {

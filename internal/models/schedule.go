@@ -13,6 +13,7 @@ const (
 // alerts via a notify URL when a monitoring rule trips.
 type Schedule struct {
 	UUID      string `json:"uuid"`
+	UserID    string `json:"user_id,omitempty"`
 	TokenID   string `json:"token_id,omitempty"`
 	Name      string `json:"name"`
 	Cron      string `json:"cron"`
